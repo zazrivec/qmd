@@ -493,26 +493,121 @@ func extractMatches(body string, offsetsStr string, n int, findAll bool) []strin
 	return results
 }
 
-func (s *Store) SaveEmbedding(hash string, seq int, vec []float32) error {
-	blob, err := sqlite_vec.SerializeFloat32(vec)
-	if err != nil {
-		return err
-	}
-	key := fmt.Sprintf("%s_%d", hash, seq)
+// SaveEmbeddings stores all chunk vectors of one document in a single transaction.
+// A document counts as embedded once it has any vector (see GetPendingEmbeddings),
+// so its vectors must be written all together or not at all.
+func (s *Store) SaveEmbeddings(hash string, vecs [][]float32) error {
 	tx, err := s.DB.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	_, err = tx.Exec(`INSERT OR IGNORE INTO content_vectors (hash, seq) VALUES (?, ?)`, hash, seq)
-	if err != nil {
-		return err
-	}
-	_, err = tx.Exec(`INSERT OR REPLACE INTO vectors_vec (hash_seq, embedding) VALUES (?, ?)`, key, blob)
-	if err != nil {
-		return err
+	for seq, vec := range vecs {
+		blob, err := sqlite_vec.SerializeFloat32(vec)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO content_vectors (hash, seq) VALUES (?, ?)`, hash, seq); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT OR REPLACE INTO vectors_vec (hash_seq, embedding) VALUES (?, ?)`, vecKey(hash, seq), blob); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
+}
+
+func vecKey(hash string, seq int) string {
+	return fmt.Sprintf("%s_%d", hash, seq)
+}
+
+// PruneDocuments removes the documents of a collection whose path is not in seen
+// (deleted, renamed or newly excluded files) and returns how many were removed.
+// Their content and vectors are left for PruneOrphans.
+func (s *Store) PruneDocuments(colName string, seen map[string]struct{}) (int, error) {
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.Query(`SELECT id, path FROM documents WHERE collection = ?`, colName)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	var stale []int64
+	for rows.Next() {
+		var id int64
+		var path string
+		if err := rows.Scan(&id, &path); err != nil {
+			return 0, err
+		}
+		if _, ok := seen[path]; !ok {
+			stale = append(stale, id)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	rows.Close()
+
+	for _, id := range stale {
+		if _, err := tx.Exec(`DELETE FROM documents WHERE id = ?`, id); err != nil {
+			return 0, err
+		}
+	}
+	return len(stale), tx.Commit()
+}
+
+// PruneOrphans removes content and vectors no document refers to any more, such as
+// previous versions of edited files. Orphaned vectors would otherwise take up places
+// among the k nearest neighbours in SearchVec. It returns how many vectors were removed.
+func (s *Store) PruneOrphans() (int, error) {
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.Query(`SELECT hash, seq FROM content_vectors WHERE hash NOT IN (SELECT hash FROM documents)`)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	var keys []string
+	for rows.Next() {
+		var hash string
+		var seq int
+		if err := rows.Scan(&hash, &seq); err != nil {
+			return 0, err
+		}
+		keys = append(keys, vecKey(hash, seq))
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	rows.Close()
+
+	// vectors_vec exists whenever content_vectors has rows, so it is only touched then.
+	for _, key := range keys {
+		if _, err := tx.Exec(`DELETE FROM vectors_vec WHERE hash_seq = ?`, key); err != nil {
+			return 0, err
+		}
+	}
+	for _, table := range []string{"content_vectors", "content"} {
+		if _, err := tx.Exec(`DELETE FROM ` + table + ` WHERE hash NOT IN (SELECT hash FROM documents)`); err != nil {
+			return 0, err
+		}
+	}
+	return len(keys), tx.Commit()
+}
+
+// CountDocuments returns the number of indexed documents in a collection.
+func (s *Store) CountDocuments(colName string) (int, error) {
+	var n int
+	err := s.DB.QueryRow(`SELECT COUNT(*) FROM documents WHERE collection = ?`, colName).Scan(&n)
+	return n, err
 }
 
 func (s *Store) SearchVec(queryVec []float32, limit int) ([]SearchResult, error) {
