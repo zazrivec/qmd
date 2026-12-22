@@ -159,6 +159,7 @@ qmd add ~/Notes ./docs/large-docs.md.zst
 #### `update`
 Rescans all configured collections for new or modified files.
 - Updates FTS index immediately.
+- Removes documents whose files were deleted, renamed or excluded, and the vectors of previous versions of edited files. A collection where no markdown file is found is left untouched, as are documents missing from an archive.
 - If embeddings have been configured (via `qmd embed` previously), it automatically generates embeddings for new content.
 ```bash
 qmd update
@@ -173,7 +174,7 @@ qmd search "meeting" --context 2
 ```
 
 #### `embed`
-Configures embedding settings and generates vectors for pending documents.
+Configures embedding settings and generates vectors for pending documents. A document is saved only when all its chunks were embedded, so one that failed is retried by the next `embed` or `update`.
 - **Flags**:
     - `--local`: Enable local llama.cpp mode.
     - `--model-path`: Path to GGUF model (Local).

@@ -94,6 +94,7 @@ func generateEmbeddings() {
 		textsplitter.WithHeadingHierarchy(true),
 	)
 
+	failed := 0
 	for hash, doc := range pending {
 		contentToSplit := doc.Body
 
@@ -105,23 +106,35 @@ func generateEmbeddings() {
 
 		chunks, err := splitter.SplitText(contentToSplit)
 		if err != nil {
-			log.Printf("Error splitting: %v", err)
+			log.Printf("Error splitting %q: %v", doc.Title, err)
+			failed++
 			continue
 		}
 
-		for i, chunk := range chunks {
+		// Save a document only when every chunk succeeded, so that a partly failed one
+		// stays pending and the next run retries it.
+		vecs := make([][]float32, 0, len(chunks))
+		for _, chunk := range chunks {
 			vec, err := embedder.Embed(chunk, false)
 			if err != nil {
-				log.Printf("Error embedding: %v", err)
-				continue
+				log.Printf("Error embedding %q: %v", doc.Title, err)
+				break
 			}
-			if err := globalStore.SaveEmbedding(hash, i, vec); err != nil {
-				log.Fatal(err)
-			}
+			vecs = append(vecs, vec)
+		}
+		if len(vecs) < len(chunks) {
+			failed++
+			continue
+		}
+		if err := globalStore.SaveEmbeddings(hash, vecs); err != nil {
+			log.Fatal(err)
 		}
 		fmt.Print(".")
 	}
 	fmt.Println("\nDone.")
+	if failed > 0 {
+		fmt.Printf("%d documents were not embedded. Run 'qmd embed' to retry them.\n", failed)
+	}
 }
 
 func main() {
@@ -312,6 +325,12 @@ func main() {
 		Run: func(cmd *cobra.Command, args []string) {
 			for _, col := range globalConfig.Collections {
 				reindex(col)
+			}
+
+			if n, err := globalStore.PruneOrphans(); err != nil {
+				log.Printf("Error removing outdated vectors: %v", err)
+			} else if n > 0 {
+				fmt.Printf("Removed %d outdated vectors.\n", n)
 			}
 
 			// Only update embeddings if configured
@@ -632,6 +651,7 @@ func reindex(col config.Collection) {
 	}
 
 	// 2. Handle Directories (Existing Logic)
+	seen := make(map[string]struct{})
 	err = filepath.Walk(col.Path, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
@@ -652,7 +672,13 @@ func reindex(col config.Collection) {
 		}
 
 		if !info.IsDir() && strings.HasSuffix(info.Name(), ".md") {
-			content, _ := os.ReadFile(path)
+			seen[relPath] = struct{}{}
+			content, err := os.ReadFile(path)
+			if err != nil {
+				// Keep the previously indexed version of an unreadable file.
+				log.Printf("Error reading %s: %v", relPath, err)
+				return nil
+			}
 			if err := globalStore.IndexDocument(col.Name, relPath, string(content)); err != nil {
 				log.Printf("Error indexing %s: %v", relPath, err)
 			}
@@ -660,6 +686,34 @@ func reindex(col config.Collection) {
 		return nil
 	})
 	if err != nil {
+		// An incomplete walk says nothing about which files are gone.
 		log.Printf("Error walking path %s: %v", col.Path, err)
+		return
+	}
+	pruneCollection(col, seen)
+}
+
+// pruneCollection removes documents whose files no longer exist or are now excluded.
+func pruneCollection(col config.Collection, seen map[string]struct{}) {
+	for _, other := range globalConfig.Collections {
+		// Folders with the same base name share a collection name, and documents do not
+		// record which folder they came from.
+		if other.Name == col.Name && other.Path != col.Path {
+			log.Printf("Warning: %s and %s share the collection name %s, deleted documents are kept", col.Path, other.Path, col.Name)
+			return
+		}
+	}
+	if len(seen) == 0 {
+		// More likely an unmounted or wrong folder than a deliberate removal of everything.
+		if n, err := globalStore.CountDocuments(col.Name); err == nil && n > 0 {
+			log.Printf("Warning: no markdown files found in %s, keeping its %d indexed documents", col.Path, n)
+		}
+		return
+	}
+	n, err := globalStore.PruneDocuments(col.Name, seen)
+	if err != nil {
+		log.Printf("Error removing deleted documents of %s: %v", col.Name, err)
+	} else if n > 0 {
+		fmt.Printf("Removed %d deleted or excluded documents from %s.\n", n, col.Name)
 	}
 }

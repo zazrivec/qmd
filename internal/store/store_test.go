@@ -161,7 +161,7 @@ func TestVectors(t *testing.T) {
 	vec := make([]float32, 768)
 	vec[0] = 0.5
 	vec[1] = 0.5
-	err = s.SaveEmbedding(hash, 0, vec)
+	err = s.SaveEmbeddings(hash, [][]float32{vec})
 	assert.NoError(t, err)
 
 	// Search Vector
@@ -169,4 +169,53 @@ func TestVectors(t *testing.T) {
 	assert.NoError(t, err)
 	require.Len(t, results, 1)
 	assert.Equal(t, "vec/vec.md", results[0].Filepath)
+}
+
+func TestPrune(t *testing.T) {
+	s, cleanup := setupTestEnv(t)
+	defer cleanup()
+
+	embedPending := func() {
+		pending, err := s.GetPendingEmbeddings()
+		require.NoError(t, err)
+		for hash := range pending {
+			vec := make([]float32, 768)
+			vec[0] = 1
+			require.NoError(t, s.SaveEmbeddings(hash, [][]float32{vec, vec}))
+		}
+	}
+	vectors := func() int {
+		stats, err := s.GetStats()
+		require.NoError(t, err)
+		return stats.Embeddings
+	}
+
+	require.NoError(t, s.IndexDocument("a", "keep.md", "first version"))
+	require.NoError(t, s.IndexDocument("a", "gone.md", "removed text"))
+	require.NoError(t, s.IndexDocument("a", "copy.md", "shared text"))
+	require.NoError(t, s.IndexDocument("b", "copy.md", "shared text"))
+	embedPending()
+	require.Equal(t, 6, vectors())
+
+	// Nothing is stale yet.
+	n, err := s.PruneOrphans()
+	require.NoError(t, err)
+	assert.Zero(t, n)
+
+	require.NoError(t, s.IndexDocument("a", "keep.md", "second version"))
+	n, err = s.PruneDocuments("a", map[string]struct{}{"keep.md": {}})
+	require.NoError(t, err)
+	assert.Equal(t, 2, n)
+
+	// Vectors of "first version" and "removed text" go, "shared text" is still used by b.
+	n, err = s.PruneOrphans()
+	require.NoError(t, err)
+	assert.Equal(t, 4, n)
+	assert.Equal(t, 2, vectors())
+	_, err = s.GetDocument("b", "copy.md")
+	assert.NoError(t, err)
+
+	res, err := s.SearchFTS("removed", 10, 0, false)
+	require.NoError(t, err)
+	assert.Empty(t, res)
 }
